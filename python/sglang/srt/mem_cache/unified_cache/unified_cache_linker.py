@@ -19,12 +19,17 @@ The tree only needs a handful of guarded hooks:
 
 from __future__ import annotations
 
+import logging
+import os
+import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from sglang.srt.distributed import get_tensor_model_parallel_rank
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -49,6 +54,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
+logger = logging.getLogger(__name__)
 
 _EXTERNAL_LINKER_SUPPORTED_COMPONENTS = frozenset(
     {
@@ -176,6 +182,8 @@ class UnifiedCacheLinkerWrapper:
         self.pending_loads: dict[str, tuple[NodeId, DecLockRefParams]] = {}
         # Offloads in flight, each holding a lock on its node until it lands.
         self.pending_offloads: list[_PendingOffload] = []
+        self.pending_layerwise_saves = []
+        self._mixed_logged = False
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -186,6 +194,186 @@ class UnifiedCacheLinkerWrapper:
 
     def has_hit(self, rid: str) -> bool:
         return rid in self.hit_markers
+
+    def prepare_layerwise_save(self, batch):
+        """Plan full pages before forward; only OceanDisk opts into this hook."""
+        prepare_start = time.perf_counter()
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+        allocator = self.cache.token_to_kv_pool_allocator
+        # Other layouts need their own source-page lifetime integration.
+        if type(allocator) is not PagedTokenToKVPoolAllocator:
+            return None
+        mode = batch.forward_mode
+        if not (mode.is_decode() or mode.name in ("EXTEND", "MIXED")):
+            return None
+        if not batch.spec_algorithm.is_none():
+            return None
+        if any(req.multimodal_inputs is not None for req in batch.reqs):
+            return None
+        lengths = batch.seq_lens_cpu.tolist()
+        counts = [1] * len(batch.reqs) if mode.is_decode() else batch.extend_lens
+        # Prefill uses the same CPU tokens as ScheduleBatch.prepare_for_extend.
+        # Decode must resolve actual inputs, not pending overlap-sampling outputs.
+        if mode.is_decode():
+            decode_count = len(batch.reqs)
+            phase = "decode"
+        else:
+            decode_count = len(batch.decoding_reqs or ())
+            phase = "mixed" if mode.name == "MIXED" else "prefill"
+        prefill_count = len(batch.reqs) - decode_count
+        if phase == "mixed" and not self._mixed_logged:
+            self._mixed_logged = True
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(
+                    "[OceanDisk] MIXED confirmed: prefill_requests=%d decode_requests=%d",
+                    prefill_count,
+                    decode_count,
+                )
+        # Decode requests occupy the tail, including decode converted to EXTEND
+        # by DP sync. Prefill tokens already exist on the CPU.
+        inputs = (
+            batch.input_ids[-decode_count:].detach().cpu().tolist()
+            if decode_count
+            else None
+        )
+        transfers, completed = [], []
+        page_size = self.cache.page_size
+        for req_index, (req, end, count) in enumerate(
+            zip(batch.reqs, lengths, counts, strict=True)
+        ):
+            start = end - count
+            history = getattr(req, "_uc_layerwise_tokens", None)
+            rebuild_history = history is None or len(history) < start
+            hashes = getattr(req, "_uc_layerwise_hashes", None)
+            if rebuild_history or hashes is None:
+                hashes = req._uc_layerwise_hashes = []
+            else:
+                # Replayed/retracted forwards can replace tokens from start.
+                # A bigram also depends on the next raw token.
+                unchanged = max(0, start - int(self.cache.tree_core.is_eagle))
+                del hashes[unchanged // page_size :]
+            if rebuild_history:
+                history = list(req.origin_input_ids[:start])
+                history.extend(req.output_ids[: max(0, start - len(history))])
+            if len(history) < start:
+                raise RuntimeError(
+                    "OceanDisk cannot reconstruct the forward's token prefix."
+                )
+            del history[start:]
+            if req_index >= prefill_count:
+                history.append(inputs[req_index - prefill_count])
+            else:
+                history.extend(req.get_fill_ids()[start:end])
+            tokens = history
+            req._uc_layerwise_tokens = tokens
+            first = max(
+                start // page_size,
+                req.kv.cache_protected_len // page_size,
+                getattr(req, "_uc_layerwise_submitted_tokens", 0) // page_size,
+            )
+            last = end // page_size
+            if first >= last:
+                continue
+            key = RadixKey(
+                tokens,
+                req.extra_key,
+                cache_salt=req.cache_salt,
+                is_bigram=self.cache.tree_core.is_eagle,
+            ).page_aligned(page_size)
+            hashed_tokens = len(hashes) * page_size
+            if hashed_tokens < len(key):
+                hashes.extend(
+                    get_storage_hash_str(
+                        key[hashed_tokens:],
+                        prior_hash=hashes[-1] if hashes else None,
+                        page_size=page_size,
+                    )
+                )
+            slots = self.cache.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, first * page_size : last * page_size
+            ].clone()
+            transfers.append(
+                PoolTransfer(
+                    name=PoolName.KV,
+                    keys=hashes[first:last],
+                    device_indices=slots,
+                )
+            )
+            completed.append((req, last * page_size))
+        if not transfers:
+            return None
+        plan_done = time.perf_counter()
+        session = self.cache_linker.begin_layerwise_save(transfers, phase=phase)
+        for transfer, (req, _) in zip(transfers, completed, strict=True):
+            receipts = getattr(req, "_uc_layerwise_receipts", None)
+            if receipts is None:
+                receipts = req._uc_layerwise_receipts = set()
+            receipts.update(
+                receipt
+                for receipt in self.cache_linker.get_layerwise_receipts(transfer.keys)
+                if receipt is not None
+            )
+        if session is not None:
+            pin_start = time.perf_counter()
+            pages = torch.cat(
+                [
+                    transfer.device_indices[::page_size] // page_size
+                    for transfer in transfers
+                ]
+            )
+            lease = allocator.pin_pages_for_io(pages)
+            pin_ms = (time.perf_counter() - pin_start) * 1000
+            session.release_source = lambda: allocator.unpin_pages_for_io(lease)
+
+            def on_submitted():
+                if not session.aborted:
+                    for req, length in completed:
+                        req._uc_layerwise_submitted_tokens = length
+                self.pending_layerwise_saves.append(session)
+
+            session.on_submitted = on_submitted
+            session.prepare_ms = (time.perf_counter() - prepare_start) * 1000
+            session.prepare_details.update(
+                plan=(plan_done - prepare_start) * 1000,
+                pin=pin_ms,
+            )
+            session.prepare_details["other"] = session.prepare_ms - sum(
+                session.prepare_details.values()
+            )
+        return session
+
+    def get_layerwise_page_hashes(self, req, key: RadixKey) -> list[str] | None:
+        """Reuse this request's planned hashes for its inserted page prefix.
+
+        The request namespace is fixed. Replayed token suffixes invalidate
+        their hashes in prepare_layerwise_save, so no token rescan is needed.
+        """
+        hashes = getattr(req, "_uc_layerwise_hashes", None)
+        if hashes is None:
+            return None
+        pages = len(key) // self.cache.page_size
+        if len(hashes) < pages:
+            return None
+        return hashes if len(hashes) == pages else hashes[:pages]
+
+    def num_completed_layerwise_saves(self):
+        count = 0
+        for session in self.pending_layerwise_saves:
+            if not session.completion.done():
+                break
+            count += 1
+        return count
+
+    def take_completed_layerwise_saves(self, count):
+        return [
+            session.completion.result()
+            for session in self.pending_layerwise_saves[:count]
+        ]
+
+    def commit_completed_layerwise_saves(self, successes):
+        for success in successes:
+            self.pending_layerwise_saves.pop(0).finish(success)
 
     # ---- match: probe the remote store and report host_hit_length ----
 
@@ -201,6 +389,12 @@ class UnifiedCacheLinkerWrapper:
         if not tail_hashes:
             return result
 
+        perf_match = (
+            os.environ.get("SGLANG_OCEANDISK_PERF_TRACE") == "1"
+            and type(self.cache_linker).__module__.endswith("oceandisk_direct_linker")
+            and get_tensor_model_parallel_rank() == 0
+        )
+        lookup_start = time.perf_counter() if perf_match else 0.0
         lookup_transfers = []
         for component in self._components:
             transfer = component.build_external_linker_transfer(
@@ -212,11 +406,51 @@ class UnifiedCacheLinkerWrapper:
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+        restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
+        lookup_end = time.perf_counter() if perf_match else 0.0
         hit_pages = self._sync_restorable_prefix(
-            self.cache_linker.lookup(req.rid, lookup_transfers),
+            restorable,
             num_pages=len(tail_hashes),
             device_hit_pages=0,
         )
+        if perf_match:
+            rank_sync_ms = (time.perf_counter() - lookup_end) * 1000
+            # Inspect only the diagnostic path; do not retain live stack frames.
+            source = "unknown"
+            caller = "unknown"
+            frame = sys._getframe(1)
+            try:
+                for _ in range(16):
+                    if frame is None:
+                        break
+                    name = frame.f_code.co_name
+                    if name in ("match_prefix_for_req", "init_next_round_input"):
+                        source = name
+                        parent = frame.f_back
+                        if parent is not None:
+                            caller = f"{parent.f_code.co_name}:{parent.f_lineno}"
+                        del parent
+                        break
+                    frame = frame.f_back
+            finally:
+                del frame
+            query_seq = getattr(req, "_od_perf_query_seq", 0) + 1
+            req._od_perf_query_seq = query_seq
+            logger.info(
+                "[OceanDisk PERF MATCH] rid=%s input_tokens=%d hbm_tokens=%d "
+                "query_pages=%d od_tokens=%d lookup_ms=%.3f rank_sync_ms=%.3f "
+                "query_seq=%d source=%s caller=%s",
+                req.rid,
+                len(key),
+                device_hit_len,
+                len(tail_hashes),
+                hit_pages * page,
+                (lookup_end - lookup_start) * 1000,
+                rank_sync_ms,
+                query_seq,
+                source,
+                caller,
+            )
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
@@ -578,6 +812,9 @@ class UnifiedCacheLinkerWrapper:
 
     def reset(self) -> None:
         self.cache_linker.reset()
+        self.commit_completed_layerwise_saves(
+            self.take_completed_layerwise_saves(len(self.pending_layerwise_saves))
+        )
         self.hit_markers.clear()
         self._release_pending_locks()
 
@@ -602,4 +839,7 @@ class UnifiedCacheLinkerWrapper:
 
     def close(self) -> None:
         self.cache_linker.close()
+        self.commit_completed_layerwise_saves(
+            self.take_completed_layerwise_saves(len(self.pending_layerwise_saves))
+        )
         self._release_pending_locks()
