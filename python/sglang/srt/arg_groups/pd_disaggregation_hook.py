@@ -19,6 +19,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _uses_dsa_attention(server_args: ServerArgs, cfg) -> bool:
+    if cfg.attention_backend is not None:
+        return cfg.attention_backend == "dsa"
+    # Model adjustments run later and give a DSA model the dsa backend.
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    return is_deepseek_dsa(model_config_of(server_args).hf_config)
+
+
 def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
     cfg = resolving_view(server_args)
@@ -42,6 +51,65 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "disaggregation transfer backend 'mooncake_tcp' -> mooncake "
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
+
+    if cfg.disaggregation_linker_notify:
+        requirements = {
+            "prefill or decode mode": cfg.disaggregation_mode in ("prefill", "decode"),
+            "--disaggregation-transfer-backend mooncake": (
+                cfg.disaggregation_transfer_backend == "mooncake"
+            ),
+            "--enable-unified-cache-external-linker": (
+                cfg.enable_unified_cache_external_linker
+            ),
+            "--unified-cache-external-linker-backend oceandisk": (
+                cfg.unified_cache_external_linker_backend == "oceandisk"
+            ),
+            "decode radix cache": (
+                cfg.disaggregation_mode != "decode"
+                or cfg.disaggregation_decode_enable_radix_cache
+            ),
+            "DSA attention": _uses_dsa_attention(server_args, cfg),
+            "prefill interleave CP": (
+                cfg.disaggregation_mode != "prefill"
+                or (cfg.enable_prefill_cp and cfg.cp_strategy == "interleave")
+            ),
+            "replicated DSA layers": not cfg.enable_dsa_cache_layer_split,
+            "CP0 transfer owner": (
+                not envs.SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER.get()
+            ),
+            "no decode offload": not cfg.disaggregation_decode_enable_offload_kvcache,
+            "no speculative decoding": cfg.speculative_algorithm is None,
+            "dcp-size=1": cfg.dcp_size == 1,
+            "pp-size=1": cfg.pp_size == 1,
+            "prefill dp-size=1": (
+                cfg.disaggregation_mode != "prefill" or cfg.dp_size == 1
+            ),
+            "decode DP attention with tp-size divisible by dp-size": (
+                cfg.dp_size == 1
+                or (
+                    cfg.disaggregation_mode == "decode"
+                    and cfg.enable_dp_attention
+                    and cfg.dp_size > 0
+                    and cfg.tp_size % cfg.dp_size == 0
+                )
+            ),
+            "no hierarchical cache": not cfg.enable_hierarchical_cache,
+            "no host_pool retraction backup": (
+                cfg.disaggregation_decode_retraction_backup != "host_pool"
+            ),
+            "no staging": not envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
+            "GET slice pages > 0": (
+                envs.SGLANG_DISAGGREGATION_LINKER_GET_PAGES.get() > 0
+            ),
+            "GET decode interval > 0": (
+                envs.SGLANG_DISAGGREGATION_LINKER_GET_DECODE_INTERVAL.get() > 0
+            ),
+        }
+        for requirement, satisfied in requirements.items():
+            if not satisfied:
+                raise ValueError(
+                    f"--disaggregation-linker-notify requires {requirement}."
+                )
 
     if cfg.disaggregation_mode == "prefill" and cfg.dcp_size > 1:
         logger.warning(

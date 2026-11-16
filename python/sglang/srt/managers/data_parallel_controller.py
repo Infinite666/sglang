@@ -19,6 +19,7 @@ import multiprocessing as mp
 import signal
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum, auto
 
@@ -82,6 +83,10 @@ from sglang.utils import TypeBasedDispatcher, get_exception_traceback
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
+
+
+_LINKER_AFFINITY_TOKENS = 4096
+_LINKER_AFFINITY_SESSIONS = 65536
 
 
 class LoadBalanceMethod(Enum):
@@ -170,6 +175,16 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
+        # A follow-up round finds its prefix only on the group that served the
+        # last one, so linker notifications keep a session on one DP group.
+        # The configured method places a session's first request.
+        self._linker_affinity = OrderedDict()
+        self._linker_new_session = self.dispatching
+        if (
+            get_disagg().disaggregation_linker_notify
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            self.dispatching = self.linker_affinity_scheduler
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
@@ -778,12 +793,30 @@ class DataParallelController:
             if self.status[slot]:
                 logger.debug(f"Choose worker {slot}")
                 sock_send(self.workers[slot], req)
-                return
+                return slot
             attempts += 1
         raise RuntimeError(
             f"Cannot route request: all {len(active)} active DP workers "
             "are unavailable."
         )
+
+    def linker_affinity_scheduler(self, req: Req):
+        if self.maybe_external_dp_rank_routing(req):
+            return
+
+        key = getattr(req, "routing_key", None) or hash(
+            tuple((getattr(req, "input_ids", None) or ())[:_LINKER_AFFINITY_TOKENS])
+        )
+        slot = self._linker_affinity.get(key)
+        if slot is not None and slot in self._active_workers and self.status[slot]:
+            self._linker_affinity.move_to_end(key)
+            sock_send(self.workers[slot], req)
+            return
+
+        self._linker_affinity[key] = self._linker_new_session(req)
+        self._linker_affinity.move_to_end(key)
+        while len(self._linker_affinity) > _LINKER_AFFINITY_SESSIONS:
+            self._linker_affinity.popitem(last=False)
 
     def follow_bootstrap_room_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -795,12 +828,14 @@ class DataParallelController:
         )
         target_rank = req.bootstrap_room % len(self.workers)
         sock_send(self.workers[target_rank], req)
+        return target_rank
 
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
         target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
         sock_send(self.workers[target_worker], req)
+        return target_worker
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
@@ -810,6 +845,7 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
         sock_send(self.workers[target_worker], req)
+        return target_worker
 
     def event_loop(self):
         while True:
