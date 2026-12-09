@@ -195,7 +195,28 @@ def report_routing(label, rows):
     )
 
 
-def dispatch(label, submit, events, stream, per_layer=False, quiet=False, start_wait=None):
+def wait_for_dispatch(events, returned, sync_device):
+    if sync_device is not None:
+        torch.cuda.synchronize(sync_device)
+        return []
+
+    marks = []
+    for event in events:
+        event.synchronize()
+        marks.append((time.perf_counter() - returned) * 1000)
+    return marks
+
+
+def dispatch(
+    label,
+    submit,
+    events,
+    stream,
+    per_layer=False,
+    quiet=False,
+    start_wait=None,
+    sync_device=None,
+):
     for event in events:
         event.record(stream)
     sync = start_wait() if start_wait is not None else None
@@ -203,10 +224,7 @@ def dispatch(label, submit, events, stream, per_layer=False, quiet=False, start_
     submit_ns = time.time_ns()
     submit([event.cuda_event for event in events])
     returned = time.perf_counter()
-    marks = []
-    for event in events:
-        event.synchronize()
-        marks.append((time.perf_counter() - returned) * 1000)
+    marks = wait_for_dispatch(events, returned, sync_device)
     finished = time.perf_counter()
     finished_ns = time.time_ns()
     metrics = {
@@ -218,9 +236,10 @@ def dispatch(label, submit, events, stream, per_layer=False, quiet=False, start_
         "finished_ns": finished_ns,
     }
     if not quiet:
+        wait_field = "device_wait_ms" if sync_device is not None else "event_wait_ms"
         print(
             f"{label}: call_ms={metrics['call_ms']:.3f} "
-            f"event_wait_ms={metrics['wait_ms']:.3f} "
+            f"{wait_field}={metrics['wait_ms']:.3f} "
             f"total_ms={metrics['total_ms']:.3f} "
             f"submit_ns={submit_ns} finished_ns={finished_ns}"
         )
@@ -245,7 +264,14 @@ def dispatch(label, submit, events, stream, per_layer=False, quiet=False, start_
 
 
 def dispatch_split(
-    label, submit_span, events, stream, layers, quiet=False, start_wait=None
+    label,
+    submit_span,
+    events,
+    stream,
+    layers,
+    quiet=False,
+    start_wait=None,
+    sync_device=None,
 ):
     """Layer 0 alone, then the rest, then wait. Mirrors get_layers()."""
     for event in events:
@@ -260,11 +286,8 @@ def dispatch_split(
     rest_returned = time.perf_counter()
     # Query happens after the second submit returns, so True only means
     # "already complete when queried", not "complete before that return".
-    layer0_done_at_query = events[0].query()
-    marks = []
-    for event in events:
-        event.synchronize()
-        marks.append((time.perf_counter() - rest_returned) * 1000)
+    layer0_done_at_query = events[0].query() if sync_device is None else None
+    marks = wait_for_dispatch(events, rest_returned, sync_device)
     finished = time.perf_counter()
     finished_ns = time.time_ns()
     metrics = {
@@ -278,13 +301,16 @@ def dispatch_split(
         "finished_ns": finished_ns,
     }
     if not quiet:
+        wait_field = "device_wait_ms" if sync_device is not None else "event_wait_ms"
+        query_status = ""
+        if layer0_done_at_query is not None:
+            query_status = f" layer0_done_at_query={layer0_done_at_query}"
         print(
             f"{label}: layer0_call_ms={metrics['layer0_call_ms']:.3f} "
             f"rest_call_ms={metrics['rest_call_ms']:.3f} "
-            f"event_wait_ms={metrics['wait_ms']:.3f} "
+            f"{wait_field}={metrics['wait_ms']:.3f} "
             f"total_ms={metrics['total_ms']:.3f} "
-            f"submit_ns={first_submit_ns} finished_ns={finished_ns} "
-            f"layer0_done_at_query={layer0_done_at_query}"
+            f"submit_ns={first_submit_ns} finished_ns={finished_ns}{query_status}"
         )
         previous = 0.0
         for layer, mark in enumerate(marks):
@@ -303,31 +329,22 @@ def dispatch_split(
     return metrics
 
 
-def report_get(runs, split, layers):
-    """Print medians across repeated GET measurements."""
+def report_get(runs, split):
+    """Print medians across repeated single-GPU GET measurements."""
     totals = sorted(run["total_ms"] for run in runs)
     waits = median(run["wait_ms"] for run in runs)
     print(
         f"GET: runs={len(runs)} total_ms median={median(totals):.3f} "
         f"min={totals[0]:.3f} max={totals[-1]:.3f} "
-        f"event_wait_ms median={waits:.3f}"
+        f"device_wait_ms median={waits:.3f}"
     )
     if split:
         print(
             f"GET: layer0_call_ms median="
             f"{median(run['layer0_call_ms'] for run in runs):.3f} "
             f"rest_call_ms median="
-            f"{median(run['rest_call_ms'] for run in runs):.3f} "
-            f"layer0_done_at_query={runs[-1]['layer0_done_at_query']}"
+            f"{median(run['rest_call_ms'] for run in runs):.3f}"
         )
-    medians = [median(run["marks"][layer] for run in runs) for layer in range(layers)]
-    previous = 0.0
-    for layer, mark in enumerate(medians):
-        print(
-            f"GET layer={layer}: ready_ms={mark:.3f} "
-            f"delta_ms={mark - previous:.3f}"
-        )
-        previous = mark
 
 
 def strip_option(argv, names):
@@ -780,7 +797,10 @@ def main():
             return
 
         def run_get(quiet, start_wait=None):
+            # GIDS still receives event handles. Single-GPU GET waits once for
+            # the device after all layers have been submitted.
             events = [torch.cuda.Event() for _ in range(layers)]
+            sync_device = args.device if not is_worker or args.workers == 1 else None
             if args.split_first_layer:
                 return dispatch_split(
                     "GET",
@@ -790,15 +810,17 @@ def main():
                     layers,
                     quiet=quiet,
                     start_wait=start_wait,
+                    sync_device=sync_device,
                 )
             return dispatch(
                 "GET",
                 lambda event_handles: submit_span(0, layers, event_handles),
                 events,
                 stream,
-                per_layer=True,
+                per_layer=sync_device is None,
                 quiet=quiet,
                 start_wait=start_wait,
+                sync_device=sync_device,
             )
 
         if is_worker:
@@ -820,7 +842,7 @@ def main():
                 run_get(quiet=False)
             else:
                 runs = [run_get(quiet=True) for _ in range(args.repeat)]
-                report_get(runs, args.split_first_layer, layers)
+                report_get(runs, args.split_first_layer)
 
     for pool, (buffer, size, payload) in enumerate(zip(buffers, sizes, payloads)):
         prefix = 0 if pure_reader else payload
