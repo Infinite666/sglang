@@ -30,7 +30,6 @@ export TORCHINDUCTOR_CACHE_DIR="/home/cache/inductor"
 export SGLANG_JIT_DEEPGEMM_FAST_WARMUP=1
 export SGL_DG_USE_NVRTC=1
 
-# xinlang config
 export SGLANG_ENABLE_JIT_DEEPGEMM=true
 export SGLANG_USE_DEEPGEMM_BMM=true
 
